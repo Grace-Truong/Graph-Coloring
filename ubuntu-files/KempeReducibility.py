@@ -141,6 +141,7 @@ class Configuration:
                         aux_edges.append(kempe)
                 else:
                     aux_edges.append({start})
+        print(f"The size of vertex_index {vertex_index} The size of aux_edges {aux_edges}")
         return vertex_index, aux_edges
         
         
