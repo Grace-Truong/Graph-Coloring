@@ -4,6 +4,7 @@
 #include <scip/cons_linear.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -255,27 +256,55 @@ Auxiliary create_auxiliary(const Coloring& coloring, int i, int j,
 bool has_ncpm(const Auxiliary& auxiliary) {
     if (!auxiliary.vertices) return true;
     Mask covered = 0;
+    Mask singletons = 0;
+    bool has_full_edge = false;
     for (Mask edge : auxiliary.edges) {
         if (!edge || (edge & ~auxiliary.vertices))
             throw std::runtime_error("Invalid auxiliary hyperedge");
         covered |= edge;
+        if (std::has_single_bit(edge)) singletons |= edge;
+        has_full_edge |= edge == auxiliary.vertices;
     }
     if (covered != auxiliary.vertices) return false;
-    Model model("noncrossing_cover");
-    std::vector<SCIP_VAR*> vars;
-    for (std::size_t e = 0; e < auxiliary.edges.size(); ++e) vars.push_back(model.binary());
-    for (std::size_t e = 0; e < auxiliary.edges.size(); ++e)
-        for (std::size_t f = e + 1; f < auxiliary.edges.size(); ++f)
-            if (are_crossing(auxiliary.edges[e], auxiliary.edges[f]))
-                model.row({vars[e], vars[f]}, -SCIPinfinity(model.scip), 1);
-    for (Mask vertices = auxiliary.vertices; vertices; vertices &= vertices - 1) {
-        const Mask bit = Mask{1} << first(vertices);
-        std::vector<SCIP_VAR*> row;
-        for (std::size_t e = 0; e < auxiliary.edges.size(); ++e)
-            if (auxiliary.edges[e] & bit) row.push_back(vars[e]);
-        model.row(std::move(row), 1, 1);
-    }
-    return model.feasible();
+    if (has_full_edge || singletons == auxiliary.vertices) return true;
+
+    constexpr auto vertex_limit = std::numeric_limits<Mask>::digits;
+    std::array<std::vector<Mask>, vertex_limit> edges_by_first;
+    for (Mask edge : auxiliary.edges) edges_by_first[first(edge)].push_back(edge);
+
+    // Each subproblem is an interval of the original vertex order, even for sparse masks.
+    // For a fixed first vertex, each bit records the result for one last vertex.
+    std::array<Mask, vertex_limit> checked_intervals{};
+    std::array<Mask, vertex_limit> feasible_intervals{};
+    const auto search = [&](const auto& self, Mask vertices) -> bool {
+        if (!(vertices & ~singletons)) return true;
+        const int start = first(vertices);
+        const Mask end_bit = Mask{1} << last(vertices);
+        if (checked_intervals[start] & end_bit) return (feasible_intervals[start] & end_bit) != 0;
+
+        for (Mask edge : edges_by_first[start]) {
+            if (edge & ~vertices) continue;
+
+            // The edge covering the first vertex confines every other edge to one gap.
+            // Test the interior gaps, then the suffix after the last vertex of the edge.
+            Mask remaining = vertices ^ edge;
+            Mask boundaries = edge & (edge - 1);
+            for (; boundaries; boundaries &= boundaries - 1) {
+                const Mask boundary = Mask{1} << first(boundaries);
+                const Mask gap = remaining & (boundary - 1);
+                if (!self(self, gap)) break;
+                remaining ^= gap;
+            }
+            if (!boundaries && self(self, remaining)) {
+                checked_intervals[start] |= end_bit;
+                feasible_intervals[start] |= end_bit;
+                return true;
+            }
+        }
+        checked_intervals[start] |= end_bit;
+        return false;
+    };
+    return search(search, auxiliary.vertices);
 }
 bool is_good(const Coloring& coloring, int colors, const ColoringSet& unextendable) {
     for (int i = 0; i < colors; ++i)
