@@ -1,7 +1,4 @@
 #include "kempe.hpp"
-#include <scip/scip.h>
-#include <scip/scipdefplugins.h>
-#include <scip/cons_linear.h>
 
 #include <algorithm>
 #include <array>
@@ -18,55 +15,6 @@
 
 namespace kempe {
 namespace {
-void checked(SCIP_RETCODE result) {
-    if (result != SCIP_OKAY)
-        throw std::runtime_error("SCIP API error " + std::to_string(static_cast<int>(result)));
-}
-class Model {
-public:
-    SCIP* scip = nullptr;
-    explicit Model(const char* name) {
-        checked(SCIPcreate(&scip));
-        try {
-            checked(SCIPincludeDefaultPlugins(scip));
-            checked(SCIPsetIntParam(scip, "display/verblevel", 0));
-            checked(SCIPcreateProbBasic(scip, name));
-            checked(SCIPsetIntParam(scip, "limits/solutions", 1));
-        } catch (...) {
-            SCIPfree(&scip);
-            throw;
-        }
-    }
-    ~Model() { SCIPfree(&scip); }
-    Model(const Model&) = delete;
-    Model& operator=(const Model&) = delete;
-    SCIP_VAR* binary() {
-        SCIP_VAR* var = nullptr;
-        checked(SCIPcreateVarBasic(scip, &var, "", 0, 1, 0, SCIP_VARTYPE_BINARY));
-        const auto result = SCIPaddVar(scip, var);
-        auto* borrowed = var;
-        checked(SCIPreleaseVar(scip, &var));
-        checked(result);
-        return borrowed; // The problem owns a reference until Model destruction.
-    }
-    void row(std::vector<SCIP_VAR*> vars, double lower, double upper) {
-        std::vector<SCIP_Real> values(vars.size(), 1);
-        SCIP_CONS* cons = nullptr;
-        checked(SCIPcreateConsBasicLinear(scip, &cons, "", static_cast<int>(vars.size()),
-                                          vars.data(), values.data(), lower, upper));
-        const auto result = SCIPaddCons(scip, cons);
-        checked(SCIPreleaseCons(scip, &cons));
-        checked(result);
-    }
-    bool feasible() {
-        checked(SCIPsolve(scip));
-        if (SCIPgetNSols(scip) > 0) return true;
-        if (SCIPgetStatus(scip) == SCIP_STATUS_INFEASIBLE) return false;
-        throw std::runtime_error("SCIP did not establish feasibility or infeasibility (status " +
-                                 std::to_string(static_cast<int>(SCIPgetStatus(scip))) + ")");
-    }
-};
-
 int first(Mask mask) { return std::countr_zero(mask); }
 int last(Mask mask) { return 63 - std::countl_zero(mask); }
 void require_colors(int colors) {
@@ -141,30 +89,77 @@ std::size_t ColoringHash::operator()(const Coloring& coloring) const noexcept {
 }
 
 struct ExtensionSolver::Impl {
+    struct Decision {
+        std::size_t previous_position;
+        Mask choices;
+        Mask unused_colors;
+        Mask assigned = 0;
+    };
+
     const Graph& graph;
-    int colors;
-    Model model{"edge_coloring"};
-    std::vector<SCIP_VAR*> vars;
-    std::vector<SCIP_VAR*> fixed;
-    bool solved = false;
-    Impl(const Graph& graph_, int colors_) : graph(graph_), colors(colors_) {
+    Mask allowed;
+    bool degree_feasible;
+    std::vector<Mask> used;
+    std::vector<std::size_t> search_edges;
+    std::vector<Decision> decisions;
+
+    Impl(const Graph& graph_, int colors) : graph(graph_), used(graph.vertices.size()) {
         require_colors(colors);
-        vars.reserve(graph.edges.size() * static_cast<std::size_t>(colors));
-        for (std::size_t i = 0; i < graph.edges.size() * static_cast<std::size_t>(colors); ++i)
-            vars.push_back(model.binary());
-        for (std::size_t e = 0; e < graph.edges.size(); ++e) {
-            std::vector<SCIP_VAR*> row;
-            for (int c = 0; c < colors; ++c) row.push_back(vars[e * colors + c]);
-            model.row(std::move(row), 1, 1);
-        }
-        for (const auto& incident : graph.incident) {
-            if (incident.size() < 2) continue;
-            for (int c = 0; c < colors; ++c) {
-                std::vector<SCIP_VAR*> row;
-                for (int e : incident) row.push_back(vars[e * colors + c]);
-                model.row(std::move(row), -SCIPinfinity(model.scip), 1);
+        allowed = colors == 64 ? ~Mask{0} : (Mask{1} << colors) - 1;
+        degree_feasible = std::none_of(graph.incident.begin(), graph.incident.end(),
+                                       [colors](const auto& edges) {
+                                           return edges.size() > static_cast<std::size_t>(colors);
+                                       });
+    }
+
+    bool search(Mask unused_colors) {
+        decisions.clear();
+        while (decisions.size() < search_edges.size()) {
+            const auto depth = decisions.size();
+            std::size_t next = depth;
+            Mask choices = 0;
+            int fewest_choices = std::numeric_limits<Mask>::digits + 1;
+            for (std::size_t i = depth; i < search_edges.size(); ++i) {
+                const auto& edge = graph.edges[search_edges[i]];
+                const Mask available = allowed & ~(used[edge.u] | used[edge.v]);
+                const int count = std::popcount(available);
+                if (count < fewest_choices) {
+                    next = i;
+                    choices = available;
+                    fewest_choices = count;
+                    if (!count) break;
+                }
             }
+
+            // Globally unused colors are interchangeable within this branch.
+            const Mask unused_choices = choices & unused_colors;
+            if (unused_choices)
+                choices = (choices & ~unused_colors) | (Mask{1} << first(unused_choices));
+            std::swap(search_edges[depth], search_edges[next]);
+            decisions.push_back({next, choices, unused_colors});
+
+            // The assigned edges occupy the prefix of search_edges. Restore each
+            // exhausted decision before retrying the previous edge.
+            while (!decisions.empty()) {
+                auto& decision = decisions.back();
+                const auto position = decisions.size() - 1;
+                const auto& edge = graph.edges[search_edges[position]];
+                used[edge.u] ^= decision.assigned;
+                used[edge.v] ^= decision.assigned;
+                if (decision.choices) {
+                    decision.assigned = Mask{1} << first(decision.choices);
+                    decision.choices ^= decision.assigned;
+                    used[edge.u] |= decision.assigned;
+                    used[edge.v] |= decision.assigned;
+                    unused_colors = decision.unused_colors & ~decision.assigned;
+                    break;
+                }
+                std::swap(search_edges[position], search_edges[decision.previous_position]);
+                decisions.pop_back();
+            }
+            if (decisions.empty()) return false;
         }
+        return true;
     }
 };
 ExtensionSolver::ExtensionSolver(const Graph& graph, int colors)
@@ -174,26 +169,29 @@ bool ExtensionSolver::does_extend(const Coloring& coloring) {
     auto& s = *impl_;
     if (coloring.size() != s.graph.degrees.size())
         throw std::runtime_error("Frontier coloring has the wrong number of boundary vertices");
-    const Mask allowed = s.colors == 64 ? ~Mask{0} : (Mask{1} << s.colors) - 1;
     for (std::size_t b = 0; b < coloring.size(); ++b)
-        if ((coloring[b] & ~allowed) || std::popcount(coloring[b]) != s.graph.degrees[b])
+        if ((coloring[b] & ~s.allowed) || std::popcount(coloring[b]) != s.graph.degrees[b])
             throw std::runtime_error("Frontier coloring has an invalid color or degree");
-    if (s.solved) checked(SCIPfreeTransform(s.model.scip));
-    s.solved = false;
-    for (auto* var : s.fixed) checked(SCIPchgVarLb(s.model.scip, var, 0));
-    s.fixed.clear();
+    if (!s.degree_feasible) return false;
+
+    std::fill(s.used.begin(), s.used.end(), Mask{0});
+    s.search_edges.clear();
+    Mask unused_colors = s.allowed;
     for (std::size_t e = 0; e < s.graph.edges.size(); ++e) {
         const auto& edge = s.graph.edges[e];
-        if (edge.boundary < 0) continue;
+        if (edge.boundary < 0) {
+            s.search_edges.push_back(e);
+            continue;
+        }
         Mask mask = coloring[edge.boundary];
         for (int j = 0; j < edge.slot; ++j) mask &= mask - 1;
-        auto* var = s.vars[e * s.colors + first(mask)];
-        checked(SCIPchgVarLb(s.model.scip, var, 1));
-        s.fixed.push_back(var);
+        const Mask color = Mask{1} << first(mask);
+        if ((s.used[edge.u] | s.used[edge.v]) & color) return false;
+        s.used[edge.u] |= color;
+        s.used[edge.v] |= color;
+        unused_colors &= ~color;
     }
-    const bool result = s.model.feasible();
-    s.solved = true;
-    return result;
+    return s.search(unused_colors);
 }
 
 bool are_crossing(Mask edge1, Mask edge2) {
